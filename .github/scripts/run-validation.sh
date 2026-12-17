@@ -60,6 +60,8 @@ esac
 run_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 git_sha="$(git -C "$workspace_root" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 
+cd "$workspace_root" || exit 1
+
 # Build the CLI binary once. The script does not assume a release build.
 cli_bin="$workspace_root/target/debug/soroban-testkit"
 if ! command -v cargo >/dev/null 2>&1; then
@@ -140,7 +142,8 @@ else
 fi
 
 # 4. release-verify against the current workspace (metadata consistency).
-rv_output="$("$cli_bin" release-verify 2>/tmp/stk-validation-rv.err)"
+# Run from the workspace root to ensure the command uses the correct Cargo.toml.
+rv_output="$(cd "$workspace_root" && "$cli_bin" release-verify 2>/tmp/stk-validation-rv.err)"
 rv_status=$?
 if [ "$rv_status" -eq 0 ]; then
   record "release-verify" "pass" "workspace metadata consistent at current version"
