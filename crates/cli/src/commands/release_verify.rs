@@ -51,6 +51,10 @@ pub struct ReleaseVerifyArgs {
     /// this only when invoking the command from outside the workspace.
     #[arg(long, value_name = "PATH", default_value = ".")]
     workspace: PathBuf,
+    /// Show a read-only report of the release metadata changes that would be
+    /// implied by releasing this version.
+    #[arg(long)]
+    show_changes: bool,
 }
 
 /// Run `release-verify`: check that the workspace's crate metadata is
@@ -113,6 +117,14 @@ pub fn run(args: ReleaseVerifyArgs) -> Result<(), CliError> {
     let compat_text = read_file(&compat_path, "COMPATIBILITY.md")?;
     findings.extend(check_compatibility_lists_sdk(&compat_text, &sdk_pin));
 
+    if args.show_changes {
+        println!("\nRelease metadata changes for v{workspace_version}:");
+        println!("  Workspace version: {workspace_version}");
+        println!("  Published crates: {}", PUBLISHED_CRATES.join(", "));
+        println!("  Changelog: add or update \"## [{workspace_version}]\" section");
+        println!("  Compatibility: ensure soroban-sdk version is in current matrix row");
+    }
+
     if findings.is_empty() {
         println!(
             "release-verify: OK — workspace and both published crates are consistent at v{workspace_version}."
@@ -171,7 +183,7 @@ fn read_file(path: &Path, label: &str) -> Result<String, CliError> {
 /// root manifest. Returns an error if it is missing — every other check
 /// depends on it.
 fn extract_workspace_version(manifest: &str) -> Result<String, CliError> {
-    let version = first_matching_line_value(manifest, "version");
+    let version = extract_from_section(manifest, "[workspace.package]", "version");
     match version {
         Some(v) => Ok(v),
         None => Err(CliError(
@@ -222,6 +234,45 @@ fn first_matching_line_value(text: &str, key: &str) -> Option<String> {
         if let Some(rest) = trimmed.strip_prefix(&prefix) {
             if let Some(end) = rest.find('"') {
                 return Some(rest[..end].to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Extract a `key = "value"` from within a specific TOML section.
+/// Stops searching when the next section header is encountered.
+/// Handles both `key = "value"` and `key="value"` forms.
+fn extract_from_section(text: &str, section: &str, key: &str) -> Option<String> {
+    let mut in_section = false;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+
+        if trimmed.starts_with('[') {
+            if trimmed.starts_with(section) {
+                in_section = true;
+                continue;
+            } else if in_section {
+                break;
+            }
+        }
+
+        if in_section {
+            // Check for both `key = "value"` and `key="value"` forms
+            let key_patterns = [
+                format!("{key} = \""),
+                format!("{key}=\""),
+                format!("{key} =\""),
+                format!("{key}= \""),
+            ];
+
+            for pattern in &key_patterns {
+                if let Some(rest) = trimmed.strip_prefix(pattern) {
+                    if let Some(end) = rest.find('"') {
+                        return Some(rest[..end].to_owned());
+                    }
+                }
             }
         }
     }
@@ -296,13 +347,49 @@ fn check_changelog_has_version(changelog: &str, version: &str) -> Vec<Finding> {
     )]
 }
 
-/// Check that `COMPATIBILITY.md` mentions the pinned `soroban-sdk` version.
+/// Check that `COMPATIBILITY.md` mentions the pinned `soroban-sdk` version
+/// in the current matrix row, not just anywhere (e.g., not in examples or old rows).
 fn check_compatibility_lists_sdk(compatibility: &str, sdk_pin: &str) -> Vec<Finding> {
-    if compatibility.contains(sdk_pin) {
+    // Look for the SDK version specifically in the "Current matrix" section.
+    // The section starts with "## Current matrix" and ends at the next ## heading.
+    let current_section_start = match compatibility.find("## Current matrix") {
+        Some(pos) => pos,
+        None => return vec![format!(
+            "COMPATIBILITY.md: missing \"## Current matrix\" section; add the matrix before releasing."
+        )],
+    };
+
+    let current_section_end = compatibility[current_section_start + 1..]
+        .find("##")
+        .map(|pos| pos + current_section_start + 1)
+        .unwrap_or(compatibility.len());
+
+    let current_section = &compatibility[current_section_start..current_section_end];
+
+    // Look for the SDK version in table cells (between | delimiters) to avoid matching in examples.
+    // A table cell with the SDK version would look like: | 27.0.6 | or | 27.0.6 (unreleased) |
+    let cell_pattern = format!("| {sdk_pin}");
+    let cell_pattern_no_space = format!("|{sdk_pin}");
+
+    if current_section.contains(&cell_pattern) || current_section.contains(&cell_pattern_no_space) {
         return Vec::new();
     }
+
+    // Also check for versions with unreleased suffix or similar markers
+    if current_section.contains(&format!("{sdk_pin} (")) ||
+       current_section.contains(&format!("{sdk_pin}\n")) ||
+       current_section.contains(&format!("{sdk_pin} |")) {
+        // These might be valid matches in table rows
+        for line in current_section.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('|') && trimmed.contains(sdk_pin) {
+                return Vec::new();
+            }
+        }
+    }
+
     vec![format!(
-        "COMPATIBILITY.md: does not mention the pinned soroban-sdk version ({sdk_pin}); update the compatibility matrix before releasing."
+        "COMPATIBILITY.md: the pinned soroban-sdk version ({sdk_pin}) is not in the current matrix row; update the compatibility matrix before releasing."
     )]
 }
 
@@ -354,6 +441,8 @@ edition.workspace = true
 
     const COMPATIBILITY: &str = "\
 # Compatibility
+
+## Current matrix
 
 | soroban-sdk | protocol |
 | 27.0.6      | 23      |
@@ -448,9 +537,51 @@ soroban-sdk = { version = \"27.0.6\", features = [\"testutils\"] }
     }
 
     #[test]
+    fn compatibility_check_rejects_pin_only_in_example() {
+        let compat_with_example_only = "# Compatibility\n\n## Current matrix\n\n| soroban-testkit | soroban-sdk |\n|---|---|\n| 0.1.0 | 27.0.5 |\n\n## Examples\n\nUse `soroban-sdk = \"27.0.6\"` for newer versions.";
+        let findings = check_compatibility_lists_sdk(compat_with_example_only, "27.0.6");
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].contains("current matrix"));
+    }
+
+    #[test]
+    fn compatibility_check_accepts_unreleased_suffix() {
+        let compat_unreleased = "# Compatibility\n\n## Current matrix\n\n| soroban-testkit | soroban-sdk |\n|---|---|\n| 0.1.0 (unreleased) | 27.0.6 (unreleased) |\n";
+        let findings = check_compatibility_lists_sdk(compat_unreleased, "27.0.6");
+        assert!(findings.is_empty());
+    }
+
+    #[test]
+    fn compatibility_check_rejects_longer_version_with_same_prefix() {
+        let compat = "# Compatibility\n\n## Current matrix\n\n| soroban-testkit | soroban-sdk |\n|---|---|\n| 0.1.0 | 27.0.6 |\n";
+        let findings = check_compatibility_lists_sdk(compat, "27.0.6.1");
+        assert_eq!(findings.len(), 1);
+    }
+
+    #[test]
     fn extract_workspace_version_errors_when_absent() {
         let manifest = "[workspace]\nmembers = []\n";
         let err = extract_workspace_version(manifest).unwrap_err();
         assert!(err.0.contains("[workspace.package] version"));
+    }
+
+    #[test]
+    fn extract_workspace_version_ignores_preceding_dependency_version() {
+        let manifest = "\
+[workspace.dependencies]
+some-dep = \"0.0.1\"
+
+[workspace.package]
+version = \"0.1.0\"
+";
+        let v = extract_workspace_version(manifest).unwrap();
+        assert_eq!(v, "0.1.0");
+    }
+
+    #[test]
+    fn extract_workspace_version_handles_compact_assignment() {
+        let manifest = "[workspace.package]\nversion=\"0.1.0\"\n";
+        let v = extract_workspace_version(manifest).unwrap();
+        assert_eq!(v, "0.1.0");
     }
 }
